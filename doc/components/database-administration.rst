@@ -176,6 +176,15 @@ Multiple rows of data can be loaded to the database at once using ``.csv`` files
 and the ``flux account pop-db`` command. Run ``flux account pop-db --help`` for
 ``.csv`` formatting instructions.
 
+Importing ``association_table.csv`` initializes usage checkpoints and, in
+periodic decay mode, usage bins. If earlier imports left these rows missing,
+run ``flux account-update-db`` even if the database is already at the current
+version. The next regular usage update can count retained jobs that pass the
+existing usage cutoffs. If an association with a nonzero usage total needs a
+new checkpoint, only jobs completed after the repair are counted, since
+earlier jobs may already be included in the total. In periodic decay mode,
+that total is also stored in the current usage bin when its bins are created.
+
 User and bank information can also be exported from the database using the
 ``flux account export-db`` command, which will extract information from both the
 user and bank tables and place them into ``.csv`` files.
