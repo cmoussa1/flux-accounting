@@ -12,8 +12,10 @@
 import json
 import os
 import sqlite3
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from fluxacct.database import create as c
@@ -325,6 +327,45 @@ class TestContinuousDecay(unittest.TestCase):
             WHERE username='user1' AND bank='A'
             """).fetchone()[0]
         self.assertEqual(last_job_timestamp, 9980050.0)
+
+    def test_13_imported_associations_accrue_usage_once(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            csv_path = Path(tmpdir) / "association_table.csv"
+            csv_path.write_text(
+                "creation_time,username,userid,bank,default_bank,job_usage\n"
+                "0,imported,50002,A,A,\n"
+                "0,seeded,50003,A,A,400\n",
+                encoding="utf-8",
+            )
+            with mock.patch("time.time", return_value=1100.0):
+                d.populate_db(self.conn, str(csv_path))
+
+        checkpoints = self.conn.execute("""
+            SELECT username, last_job_timestamp FROM job_usage_factor_table
+            WHERE userid IN (50002, 50003) ORDER BY username
+            """)
+        self.assertEqual(
+            [tuple(row) for row in checkpoints],
+            [("imported", 0.0), ("seeded", 1100.0)],
+        )
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM job_usage_per_association_table"
+            ).fetchone()[0],
+            0,
+        )
+
+        insert_job(self.conn, 1, 50002, "A", 1050.0, 1100.0)
+        insert_job(self.conn, 2, 50003, "A", 1050.0, 1100.0)
+        insert_job(self.conn, 3, 50003, "A", 1150.0, 1200.0)
+        for now, expected in ((1200.0, [25.0, 150.0]), (1300.0, [12.5, 75.0])):
+            with mock.patch("time.time", return_value=now):
+                usage.update_job_usage(self.conn)
+            totals = self.conn.execute("""
+                SELECT job_usage FROM association_table
+                WHERE userid IN (50002, 50003) ORDER BY username
+                """)
+            self.assertEqual([row[0] for row in totals], expected)
 
 
 if __name__ == "__main__":
