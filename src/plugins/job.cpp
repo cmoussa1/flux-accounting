@@ -173,3 +173,37 @@ bool Job::move_usage (Association *assoc, const std::string &queue)
 
     return usage_freed;
 }
+
+
+bool Job::hold (Association *assoc)
+{
+    if (m_held_assoc)
+        return false;
+
+    assoc->held_jobs.push_back (this);
+    m_held_assoc = assoc;
+    return true;
+}
+
+
+bool Job::unhold ()
+{
+    if (!m_held_assoc)
+        return false;
+
+    std::vector<Job *> &held_jobs = m_held_assoc->held_jobs;
+    held_jobs.erase (std::remove (held_jobs.begin (), held_jobs.end (), this),
+                     held_jobs.end ());
+    m_held_assoc = nullptr;
+    return true;
+}
+
+
+bool Job::move_hold (Association *assoc)
+{
+    if (!m_held_assoc || m_held_assoc == assoc)
+        return false;
+
+    unhold ();
+    return hold (assoc);
+}
