@@ -548,13 +548,6 @@ error:
 typedef std::vector<std::pair<Association *, Job *>> held_job_candidates_t;
 
 
-static void unhold_released_jobs (const std::vector<Job *> &released)
-{
-    for (Job *job : released)
-        job->unhold ();
-}
-
-
 static void gather_held_jobs (Association *b, held_job_candidates_t &candidates)
 {
     for (Job *held_job : b->held_jobs)
@@ -574,14 +567,12 @@ static void gather_held_jobs (Association *b, held_job_candidates_t &candidates)
  * their effective priority is recomputed here from the association's current
  * factors and the job's own queue and urgency.
  *
- * The Job* pointers point at each held job's aux Job, not into the
- * associations' held_jobs lists. Removing the last flux-accounting dependency
- * fires job.state.sched synchronously, but that callback only touches the
- * persistent SCHED counters, so released jobs stay valid for the whole pass.
- * Released jobs are recorded and removed from their associations' held_jobs
- * lists after the pass completes, or before returning if the pass fails. A job
- * that fails is removed by try_release_held_job () before an exception is
- * raised on it, and is not touched again here since the exception may free it.
+ * The candidates are a separate list of pointers to each held job's aux Job,
+ * so removing a released job from its association's held_jobs list during the
+ * pass does not affect the remaining candidates. A released job is therefore
+ * unheld as soon as it is released. A job that fails is unheld by
+ * try_release_held_job () before an exception is raised on it, and is not
+ * touched again here since the exception may free it.
  */
 static int release_held_jobs_ordered (
                 flux_plugin_t *p,
@@ -621,27 +612,18 @@ static int release_held_jobs_ordered (
         return lhs.job->id < rhs.job->id;
     });
 
-
-    // store fully released jobs in this pass so that they can be removed from
-    // their association's list of held jobs
-    std::vector<Job *> released;
-
     for (auto &candidate : ordered) {
         Association *b = candidate.b;
         Job *held_job = candidate.job;
 
         release_result rc = try_release_held_job (p, b, *held_job, counters);
-        if (rc == RELEASE_ERROR) {
+        if (rc == RELEASE_ERROR)
             // held_job was already unheld and may have been freed
-            unhold_released_jobs (released);
             return -1;
-        }
         if (rc == RELEASE_DONE)
-            released.push_back (held_job);
+            held_job->unhold ();
     }
 
-    // deferred removal of released jobs from each association's held_jobs
-    unhold_released_jobs (released);
     return 0;
 }
 
