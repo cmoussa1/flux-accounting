@@ -66,7 +66,7 @@ static priority_estimate_ctx_t priority_estimate_ctx = {
 enum release_result {
     RELEASE_ERROR = -1, // a dependency removal failed; exception already raised
     RELEASE_HELD  = 0,  // job still holds a dependency; leave it held
-    RELEASE_DONE  = 1,  // job has no dependencies left; caller erases it
+    RELEASE_DONE  = 1,  // job has no dependencies left; already unheld
 };
 
 // Speculative counters for one association's usage of one queue.
@@ -338,12 +338,12 @@ static int decrement_resources (Association *b,
  * dependency related to that particular limit.
  *
  * Return RELEASE_DONE if the job ends up with no flux-accounting dependencies
- * and should be released (the caller removes it from its association's
- * held_jobs list), RELEASE_HELD if it still holds at least one dependency,
- * or RELEASE_ERROR on error. On error, the job is removed from its
- * association's held_jobs list and an exception is raised on it before
- * returning; the exception may free the job's aux Job, so the caller must not
- * touch it afterward.
+ * and is released, RELEASE_HELD if it still holds at least one dependency,
+ * or RELEASE_ERROR on error. On RELEASE_DONE and RELEASE_ERROR, the job has
+ * already been removed from its association's held_jobs list and may have
+ * been freed (an exception, raised by this function on error or by another
+ * plugin during the release, can make the job inactive), so the caller must
+ * not touch it afterward.
  *
  * A held job may carry more than one flux-accounting dependency, and it is
  * only truly released to SCHED state once *all* of them are removed. We must
@@ -362,6 +362,10 @@ static release_result try_release_held_job (flux_plugin_t *p,
     std::string dependency = "";
     flux_jobid_t held_job_id = 0;
     AssocQueueCounters &qc = counters.assoc_queue[b][held_job.queue];
+    // the flux-accounting dependencies this job is under the limit for, and
+    // so can have removed
+    std::vector<const char *> to_remove;
+    bool releasable = false;
 
     // per-job pending contributions, which are only committed to the
     // sweep-wide counters if this job ends up fully released
@@ -378,14 +382,7 @@ static release_result try_release_held_job (flux_plugin_t *p,
         && b->under_queue_max_run_jobs (held_job.queue,
                                         queues,
                                         qc.run)) {
-        if (flux_jobtap_dependency_remove (p,
-                                           held_job.id,
-                                           D_QUEUE_MRJ) < 0) {
-            dependency = D_QUEUE_MRJ;
-            held_job_id = held_job.id;
-            goto error;
-        }
-        held_job.remove_dep (D_QUEUE_MRJ);
+        to_remove.push_back (D_QUEUE_MRJ);
         job_queue_run++;
     }
     // is association under the max SCHED jobs limit for the queue the
@@ -395,14 +392,7 @@ static release_result try_release_held_job (flux_plugin_t *p,
         && b->under_queue_max_sched_jobs (held_job.queue,
                                           queues,
                                           qc.sched)) {
-        if (flux_jobtap_dependency_remove (p,
-                                           held_job.id,
-                                           D_QUEUE_MSJ) < 0) {
-            dependency = D_QUEUE_MSJ;
-            held_job_id = held_job.id;
-            goto error;
-        }
-        held_job.remove_dep (D_QUEUE_MSJ);
+        to_remove.push_back (D_QUEUE_MSJ);
         job_queue_sched++;
     }
     // is association under the max SCHED nodes limit for the queue the
@@ -414,14 +404,7 @@ static release_result try_release_held_job (flux_plugin_t *p,
                                            held_job.queue,
                                            queues,
                                            qc.sched_nodes)) {
-        if (flux_jobtap_dependency_remove (p,
-                                           held_job.id,
-                                           D_QUEUE_MSN) < 0) {
-            dependency = D_QUEUE_MSN;
-            held_job_id = held_job.id;
-            goto error;
-        }
-        held_job.remove_dep (D_QUEUE_MSN);
+        to_remove.push_back (D_QUEUE_MSN);
         job_queue_sched_nodes += held_job.nnodes ();
     }
     // is association under the max SCHED cores limit for the queue the
@@ -431,63 +414,52 @@ static release_result try_release_held_job (flux_plugin_t *p,
                                            held_job.queue,
                                            queues,
                                            qc.sched_cores)) {
-        if (flux_jobtap_dependency_remove (p,
-                                           held_job.id,
-                                           D_QUEUE_MSC) < 0) {
-            dependency = D_QUEUE_MSC;
-            held_job_id = held_job.id;
-            goto error;
-        }
-        held_job.remove_dep (D_QUEUE_MSC);
+        to_remove.push_back (D_QUEUE_MSC);
         job_queue_sched_cores += held_job.ncores ();
     }
     // is association under their overall max running jobs limit?
     if (held_job.contains_dep (D_ASSOC_MRJ)
         && b->under_max_run_jobs (counters.assoc_run[b])) {
-        if (flux_jobtap_dependency_remove (p,
-                                           held_job.id,
-                                           D_ASSOC_MRJ) < 0) {
-            dependency = D_ASSOC_MRJ;
-            held_job_id = held_job.id;
-            goto error;
-        }
-        held_job.remove_dep (D_ASSOC_MRJ);
+        to_remove.push_back (D_ASSOC_MRJ);
         job_assoc_run++;
     }
     // is association under their max SCHED jobs limit, accounting for
     // jobs already released in this pass?
     if (held_job.contains_dep (D_ASSOC_MSJ)
         && b->under_max_sched_jobs (counters.assoc_sched[b])) {
-        if (flux_jobtap_dependency_remove (p,
-                                           held_job.id,
-                                           D_ASSOC_MSJ) < 0) {
-            dependency = D_ASSOC_MSJ;
-            held_job_id = held_job.id;
-            goto error;
-        }
-        held_job.remove_dep (D_ASSOC_MSJ);
+        to_remove.push_back (D_ASSOC_MSJ);
         job_assoc_sched++;
     }
     // will association stay under or at their overall max resources limit
     // by releasing this job?
     if (held_job.contains_dep (D_ASSOC_MRES)
         && b->under_max_resources (held_job)) {
-        if (flux_jobtap_dependency_remove (p,
-                                           held_job.id,
-                                           D_ASSOC_MRES) < 0) {
-            dependency = D_ASSOC_MRES;
-            held_job_id = held_job.id;
-            goto error;
-        }
-        held_job.remove_dep (D_ASSOC_MRES);
+        to_remove.push_back (D_ASSOC_MRES);
     }
 
-    if (held_job.deps.empty ()) {
+    // Any dependency removal can trigger a callback that makes the job
+    // inactive and frees its aux Job. Update held_job and unhold it if it is
+    // releasable before removing any dependencies.
+    held_job_id = held_job.id;
+    for (const char *dep : to_remove)
+        held_job.remove_dep (dep);
+    releasable = held_job.deps.empty ();
+    if (releasable)
+        held_job.unhold ();
+
+    for (const char *dep : to_remove) {
+        if (flux_jobtap_dependency_remove (p, held_job_id, dep) < 0) {
+            dependency = dep;
+            goto error;
+        }
+    }
+
+    if (releasable) {
         // the job no longer has any flux-accounting dependencies on it;
         // check the state to see if it has any other dependencies, and if
         // so, use a speculative counter as to not wrongly release more
         // jobs than are eligible
-        flux_plugin_arg_t *job_info = flux_jobtap_job_lookup (p, held_job.id);
+        flux_plugin_arg_t *job_info = flux_jobtap_job_lookup (p, held_job_id);
         int state = FLUX_JOB_STATE_SCHED;
         if (job_info == NULL
             || flux_plugin_arg_unpack (job_info,
@@ -496,8 +468,6 @@ static release_result try_release_held_job (flux_plugin_t *p,
                                        "state", &state) < 0) {
             if (job_info)
                 flux_plugin_arg_destroy (job_info);
-            held_job_id = held_job.id;
-            held_job.unhold ();
             flux_jobtap_raise_exception (p,
                                          held_job_id,
                                          "mf_priority",
@@ -522,7 +492,7 @@ static release_result try_release_held_job (flux_plugin_t *p,
         // held jobs see the correct, headroom for each limit
         counters.assoc_run[b] += job_assoc_run;
         qc.run += job_queue_run;
-        // the job is releasable; the caller removes it from held_jobs
+        // the job was released and already removed from held_jobs
         return RELEASE_DONE;
     }
     // the job did not meet all requirements to be released; leave it held
@@ -530,9 +500,14 @@ static release_result try_release_held_job (flux_plugin_t *p,
     // entering SCHED state
     return RELEASE_HELD;
 error:
-    // remove the job from its held list before raising the exception, since
-    // the exception may make the job inactive and free its aux Job
-    held_job.unhold ();
+    // an earlier removal may have freed held_job; if the Job still exists,
+    // unhold it *before* raising the exception
+    Job *j = static_cast<Job *> (flux_jobtap_job_aux_get (
+                                                    p,
+                                                    held_job_id,
+                                                    "mf_priority:job_info"));
+    if (j)
+        j->unhold ();
     flux_jobtap_raise_exception (p,
                                  held_job_id,
                                  "mf_priority",
@@ -567,12 +542,10 @@ static void gather_held_jobs (Association *b, held_job_candidates_t &candidates)
  * their effective priority is recomputed here from the association's current
  * factors and the job's own queue and urgency.
  *
- * The candidates are a separate list of pointers to each held job's aux Job,
- * so removing a released job from its association's held_jobs list during the
- * pass does not affect the remaining candidates. A released job is therefore
- * unheld as soon as it is released. A job that fails is unheld by
- * try_release_held_job () before an exception is raised on it, and is not
- * touched again here since the exception may free it.
+ * Use the aux Job pointers only to score candidates. Releasing a job can
+ * trigger callbacks that release or destroy other candidates before this
+ * pass reaches them. Look up each job by ID and verify it is still held by
+ * the association it was scored for.
  */
 static int release_held_jobs_ordered (
                 flux_plugin_t *p,
@@ -581,7 +554,7 @@ static int release_held_jobs_ordered (
     ReleaseCounters counters;
 
     // compute each candidate's effective priority
-    struct scored { Association *b; Job *job; int64_t prio; };
+    struct scored { Association *b; flux_jobid_t id; int64_t prio; };
     std::vector<scored> ordered;
     ordered.reserve (candidates.size ());
     for (auto &c : candidates) {
@@ -592,7 +565,7 @@ static int release_held_jobs_ordered (
                                     "{s:i}", "urgency", &urgency);
             flux_plugin_arg_destroy (info);
         }
-        ordered.push_back ({c.first, c.second,
+        ordered.push_back ({c.first, c.second->id,
                             calc_priority (
                                 c.first->fairshare,
                                 get_queue_priority (c.second->queue, queues),
@@ -609,19 +582,22 @@ static int release_held_jobs_ordered (
                [] (const scored &lhs, const scored &rhs) {
         if (lhs.prio != rhs.prio)
             return lhs.prio > rhs.prio;
-        return lhs.job->id < rhs.job->id;
+        return lhs.id < rhs.id;
     });
 
-    for (auto &candidate : ordered) {
+    for (const auto &candidate : ordered) {
         Association *b = candidate.b;
-        Job *held_job = candidate.job;
+        Job *held_job = static_cast<Job *> (flux_jobtap_job_aux_get (
+                                                    p,
+                                                    candidate.id,
+                                                    "mf_priority:job_info"));
+        if (!held_job || held_job->held_assoc () != b)
+            continue;
 
-        release_result rc = try_release_held_job (p, b, *held_job, counters);
-        if (rc == RELEASE_ERROR)
-            // held_job was already unheld and may have been freed
+        // a released or failed job was already unheld and may have been
+        // freed, so don't touch held_job after this call
+        if (try_release_held_job (p, b, *held_job, counters) == RELEASE_ERROR)
             return -1;
-        if (rc == RELEASE_DONE)
-            held_job->unhold ();
     }
 
     return 0;
